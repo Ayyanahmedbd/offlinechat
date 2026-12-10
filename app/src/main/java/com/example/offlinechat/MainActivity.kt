@@ -38,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,11 +51,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 
-private val Green = Color(0xFF2ECC71)
-private val Bg = Color(0xFF0E1111)
-private val Card = Color(0xFF1B2222)
-private val Gray = Color(0xFF8A9696)
-private val Red = Color(0xFFE74C3C)
+internal val MtGreen = Color(0xFF2ECC71)
+internal val MtBg = Color(0xFF0E1111)
+internal val MtCard = Color(0xFF1B2222)
+internal val MtGray = Color(0xFF8A9696)
+internal val MtRed = Color(0xFFE74C3C)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,21 +63,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Green,
+                    primary = MtGreen,
                     onPrimary = Color.Black,
-                    background = Bg,
-                    surface = Card,
+                    background = MtBg,
+                    surface = MtCard,
                     onBackground = Color.White,
                     onSurface = Color.White
                 )
             ) {
-                ChatScreen()
+                AppRoot()
             }
         }
     }
 }
 
-private fun requiredPermissions(): Array<String> {
+private fun nearbyPermissions(): Array<String> {
     val base: Array<String> =
         if (Build.VERSION.SDK_INT >= 33) arrayOf(
             Manifest.permission.BLUETOOTH_ADVERTISE,
@@ -92,29 +93,67 @@ private fun requiredPermissions(): Array<String> {
     return base + Manifest.permission.RECORD_AUDIO
 }
 
-@Composable
-fun ChatScreen(vm: ChatViewModel = viewModel()) {
-    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        if (!vm.started.value) JoinScreen(vm) else ChatBody(vm)
-    }
-}
+private fun routerPermissions(): Array<String> =
+    arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
 
 @Composable
-fun JoinScreen(vm: ChatViewModel) {
-    var name by remember { mutableStateOf("") }
+fun AppRoot() {
+    val chat: ChatViewModel = viewModel()
+    val router: RouterViewModel = viewModel()
+    var mode by rememberSaveable { mutableStateOf("home") }
+    var name by rememberSaveable { mutableStateOf("") }
     var denied by remember { mutableStateOf(false) }
 
-    val launcher = rememberLauncherForActivityResult(
+    val nearbyLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         if (result.values.all { it }) {
             denied = false
-            vm.start(name.trim())
+            chat.start(name.trim())
+            mode = "nearby"
+        } else {
+            denied = true
+        }
+    }
+    val routerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        if (result.values.all { it }) {
+            denied = false
+            router.start(name.trim())
+            mode = "router"
         } else {
             denied = true
         }
     }
 
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        when {
+            mode == "nearby" && chat.started.value -> ChatBody(chat)
+            mode == "router" && router.started.value ->
+                RouterScreen(router) {
+                    router.stop()
+                    mode = "home"
+                }
+            else -> HomeScreen(
+                name = name,
+                onName = { name = it },
+                denied = denied,
+                onNearby = { nearbyLauncher.launch(nearbyPermissions()) },
+                onRouter = { routerLauncher.launch(routerPermissions()) }
+            )
+        }
+    }
+}
+
+@Composable
+fun HomeScreen(
+    name: String,
+    onName: (String) -> Unit,
+    denied: Boolean,
+    onNearby: () -> Unit,
+    onRouter: () -> Unit
+) {
     Column(
         Modifier
             .fillMaxSize()
@@ -124,36 +163,45 @@ fun JoinScreen(vm: ChatViewModel) {
     ) {
         Box(
             Modifier
-                .size(110.dp)
+                .size(100.dp)
                 .clip(CircleShape)
-                .background(Green),
+                .background(MtGreen),
             contentAlignment = Alignment.Center
-        ) { Text("📻", fontSize = 54.sp) }
-        Spacer(Modifier.height(20.dp))
+        ) { Text("📻", fontSize = 50.sp) }
+        Spacer(Modifier.height(16.dp))
         Text("অফলাইন রেডিও", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
-        Text("ইন্টারনেট ছাড়া বন্ধুদের সাথে চ্যাট ও কথা", color = Gray, fontSize = 14.sp)
-        Spacer(Modifier.height(32.dp))
+        Text("ইন্টারনেট ছাড়া বন্ধুদের সাথে চ্যাট ও কথা", color = MtGray, fontSize = 14.sp)
+        Spacer(Modifier.height(28.dp))
         OutlinedTextField(
             value = name,
-            onValueChange = { name = it },
+            onValueChange = onName,
             label = { Text("আপনার নাম (সবার আলাদা)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(20.dp))
         Button(
-            onClick = { launcher.launch(requiredPermissions()) },
+            onClick = onNearby,
             enabled = name.isNotBlank(),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp),
-            shape = RoundedCornerShape(26.dp)
-        ) { Text("যোগ দিন", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                .height(56.dp),
+            shape = RoundedCornerShape(28.dp)
+        ) { Text("📶 কাছাকাছি মোড (ব্লুটুথ)", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = onRouter,
+            enabled = name.isNotBlank(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            shape = RoundedCornerShape(28.dp)
+        ) { Text("📡 রাউটার মোড (ভিডিও কল)", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         if (denied) {
             Spacer(Modifier.height(12.dp))
             Text(
-                "সব পারমিশন (মাইক্রোফোন সহ) না দিলে চলবে না। সেটিংস থেকে দিন।",
-                color = Red,
+                "সব পারমিশন না দিলে চলবে না। সেটিংস থেকে দিন।",
+                color = MtRed,
                 textAlign = TextAlign.Center
             )
         }
@@ -176,7 +224,7 @@ fun ChatBody(vm: ChatViewModel) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .background(Card)
+                .background(MtCard)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -186,10 +234,10 @@ fun ChatBody(vm: ChatViewModel) {
                 Modifier
                     .size(10.dp)
                     .clip(CircleShape)
-                    .background(if (vm.connectedCount.value > 0) Green else Gray)
+                    .background(if (vm.connectedCount.value > 0) MtGreen else MtGray)
             )
             Spacer(Modifier.width(6.dp))
-            Text("${vm.connectedCount.value} জন যুক্ত", color = Gray, fontSize = 13.sp)
+            Text("${vm.connectedCount.value} জন যুক্ত", color = MtGray, fontSize = 13.sp)
         }
 
         LazyColumn(
@@ -206,7 +254,7 @@ fun ChatBody(vm: ChatViewModel) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .background(Card)
+                .background(MtCard)
                 .padding(vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -216,9 +264,9 @@ fun ChatBody(vm: ChatViewModel) {
                     .clip(CircleShape)
                     .background(
                         when {
-                            tx -> Red
-                            rx != null -> Gray
-                            else -> Green
+                            tx -> MtRed
+                            rx != null -> MtGray
+                            else -> MtGreen
                         }
                     )
                     .pointerInput(Unit) {
@@ -237,7 +285,7 @@ fun ChatBody(vm: ChatViewModel) {
                     rx != null -> "$rx কথা বলছেন..."
                     else -> "চেপে ধরে কথা বলুন"
                 },
-                color = if (tx) Red else Gray,
+                color = if (tx) MtRed else MtGray,
                 fontSize = 13.sp
             )
             Spacer(Modifier.height(8.dp))
@@ -257,7 +305,7 @@ fun ChatBody(vm: ChatViewModel) {
                 Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = { vm.send(input); input = "" },
-                    colors = ButtonDefaults.buttonColors(containerColor = Green)
+                    colors = ButtonDefaults.buttonColors(containerColor = MtGreen)
                 ) { Text("পাঠান") }
             }
         }
@@ -268,7 +316,7 @@ fun ChatBody(vm: ChatViewModel) {
 fun Bubble(m: ChatMsg) {
     if (m.kind == Kind.SYSTEM) {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text(m.text, color = Gray, fontSize = 12.sp, textAlign = TextAlign.Center)
+            Text(m.text, color = MtGray, fontSize = 12.sp, textAlign = TextAlign.Center)
         }
         return
     }
@@ -279,12 +327,12 @@ fun Bubble(m: ChatMsg) {
     ) {
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = if (self) Green else Card,
+            color = if (self) MtGreen else MtCard,
             modifier = Modifier.widthIn(max = 280.dp)
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 if (!self) {
-                    Text(m.sender, color = Green, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(m.sender, color = MtGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 Text(m.text, color = if (self) Color.Black else Color.White)
             }
