@@ -3,12 +3,6 @@ package com.example.offlinechat
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
-import android.graphics.Matrix
-import android.graphics.Rect
-import android.graphics.YuvImage
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -27,7 +21,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
-import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
@@ -48,6 +41,8 @@ private const val T_REJECT = 4
 private const val T_END = 5
 private const val T_VIDEO = 6
 private const val T_AUDIO = 7
+
+data class Note(val en: String, val bn: String)
 
 data class Peer(val id: String, val name: String, val ip: String, val port: Int, val lastSeen: Long)
 
@@ -102,13 +97,15 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx: Context = app.applicationContext
     private val handler = Handler(Looper.getMainLooper())
     private val myId = UUID.randomUUID().toString().take(8)
-    var myName = "বন্ধু"
+    var myName = "Friend"
 
     val started = mutableStateOf(false)
-    val netStatus = mutableStateOf("Wi-Fi খোঁজা হচ্ছে...")
+
+    // 0 searching, 1 connected, 2 lost, 3 not found (still trying)
+    val netStatus = mutableStateOf(0)
     val peers = mutableStateOf<List<Peer>>(emptyList())
     val callState = mutableStateOf<CallState>(CallState.Idle)
-    val notice = mutableStateOf<String?>(null)
+    val notice = mutableStateOf<Note?>(null)
     val remoteFrame = mutableStateOf<ImageBitmap?>(null)
     val localFrame = mutableStateOf<ImageBitmap?>(null)
     val muted = mutableStateOf(false)
@@ -134,20 +131,25 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
     private var audioModeSet = false
     private var lastSent = 0L
 
-    // ---------- চালু / বন্ধ ----------
+    private fun note(en: String, bn: String) {
+        handler.post { notice.value = Note(en, bn) }
+    }
+
+    // ---------- start / stop ----------
 
     fun start(name: String) {
         if (started.value) return
-        myName = name.ifBlank { "বন্ধু" }
+        myName = name.ifBlank { "Friend" }
         started.value = true
         running = true
         networkStarted = false
+        netStatus.value = 0
 
         val c = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         cm = c
         try {
             val wm = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val lock = wm.createMulticastLock("offlinechat")
+            val lock = wm.createMulticastLock("offlineradio")
             lock.setReferenceCounted(false)
             lock.acquire()
             multicastLock = lock
@@ -164,24 +166,24 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                 }
                 bcastTargets = computeTargets(c, network)
-                handler.post { netStatus.value = "Wi-Fi যুক্ত" }
+                handler.post { netStatus.value = 1 }
                 startNetworking()
             }
 
             override fun onLost(network: Network) {
-                handler.post { netStatus.value = "Wi-Fi সংযোগ হারিয়েছে" }
+                handler.post { netStatus.value = 2 }
             }
         }
         netCb = cb
         try {
             c.requestNetwork(req, cb)
         } catch (e: Exception) {
-            netStatus.value = "Wi-Fi অনুরোধ ব্যর্থ: ${e.message}"
+            note("Wi-Fi request failed: ${e.message}", "Wi-Fi অনুরোধ ব্যর্থ: ${e.message}")
             startNetworking()
         }
         handler.postDelayed({
             if (running && !networkStarted) {
-                netStatus.value = "Wi-Fi পাওয়া যায়নি, তবুও চেষ্টা চলছে"
+                netStatus.value = 3
                 startNetworking()
             }
         }, 6000)
@@ -217,7 +219,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         netCb = null
         peerMap.clear()
         peers.value = emptyList()
-        netStatus.value = "Wi-Fi খোঁজা হচ্ছে..."
+        netStatus.value = 0
         started.value = false
     }
 
@@ -254,7 +256,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         return list
     }
 
-    // ---------- আবিষ্কার (কে কে অনলাইন) ----------
+    // ---------- discovery ----------
 
     @Synchronized
     private fun startNetworking() {
@@ -277,7 +279,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
                 server?.close()
             } catch (x: Exception) {
             }
-            handler.post { notice.value = "নেটওয়ার্ক চালু হয়নি: ${e.message}" }
+            note("Network failed to start: ${e.message}", "নেটওয়ার্ক চালু হয়নি: ${e.message}")
         }
     }
 
@@ -336,7 +338,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         handler.post { peers.value = peerMap.values.sortedBy { it.name } }
     }
 
-    // ---------- কল সংযোগ ----------
+    // ---------- call connection ----------
 
     private fun acceptLoop(ss: ServerSocket) {
         while (running && !ss.isClosed) {
@@ -409,7 +411,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
                 c.send(T_CALL, myName.toByteArray(Charsets.UTF_8))
                 handler.postDelayed({
                     if (conn === c && callState.value is CallState.Calling) {
-                        endCall(T_END, "কেউ ধরেনি")
+                        endCall(T_END, Note("No answer", "কেউ ধরেনি"))
                     }
                 }, 30000)
                 readLoop(c)
@@ -417,7 +419,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
                 handler.post {
                     if (conn == null && tok == callToken) {
                         callState.value = CallState.Idle
-                        notice.value = "কানেক্ট করা যায়নি"
+                        notice.value = Note("Could not connect", "কানেক্ট করা যায়নি")
                     }
                 }
             }
@@ -430,7 +432,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
             onFrame(c, f.first, f.second)
         }
         handler.post {
-            if (conn === c) endCall(null, "কল শেষ হয়েছে")
+            if (conn === c) endCall(null, Note("Call ended", "কল শেষ হয়েছে"))
         }
     }
 
@@ -441,10 +443,10 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
                 if (conn === c && st is CallState.Calling) beginCall(st.peer)
             }
             T_REJECT -> handler.post {
-                if (conn === c) endCall(null, "কল রিজেক্ট হয়েছে")
+                if (conn === c) endCall(null, Note("Call rejected", "কল রিজেক্ট হয়েছে"))
             }
             T_END -> handler.post {
-                if (conn === c) endCall(null, "কল শেষ হয়েছে")
+                if (conn === c) endCall(null, Note("Call ended", "কল শেষ হয়েছে"))
             }
             T_VIDEO -> if (callActive) handleVideo(data)
             T_AUDIO -> if (callActive) handleAudio(data)
@@ -457,7 +459,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         Thread {
             val ok = c.send(T_ACCEPT)
             handler.post {
-                if (ok) beginCall(st.peer) else endCall(null, "কানেকশন ব্যর্থ")
+                if (ok) beginCall(st.peer) else endCall(null, Note("Connection failed", "কানেকশন ব্যর্থ"))
             }
         }.start()
     }
@@ -481,7 +483,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         startAudio()
     }
 
-    private fun endCall(sendType: Int?, msg: String?) {
+    private fun endCall(sendType: Int?, msg: Note?) {
         callToken++
         val c = conn
         conn = null
@@ -505,7 +507,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         if (msg != null) notice.value = msg
     }
 
-    // ---------- অডিও ----------
+    // ---------- audio ----------
 
     @SuppressLint("MissingPermission")
     private fun startAudio() {
@@ -533,7 +535,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
             t.play()
             track = t
         } catch (e: Exception) {
-            notice.value = "স্পিকার চালু হয়নি"
+            note("Speaker failed to start", "স্পিকার চালু হয়নি")
         }
 
         val minIn = AudioRecord.getMinBufferSize(
@@ -550,7 +552,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
             rec?.release()
-            notice.value = "মাইক চালু হয়নি"
+            note("Microphone failed to start", "মাইক চালু হয়নি")
             return
         }
         micRunning = true
@@ -606,7 +608,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ---------- ভিডিও ----------
+    // ---------- video ----------
 
     fun onCameraFrame(img: ImageProxy) {
         try {
@@ -614,16 +616,8 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
             val now = System.currentTimeMillis()
             if (!callActive || c == null || now - lastSent < 90) return
             lastSent = now
-            val w = img.width
-            val h = img.height
-            val nv21 = toNv21(img)
-            val bos = ByteArrayOutputStream()
-            YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 40, bos)
-            val jpeg = bos.toByteArray()
-            val payload = ByteArray(jpeg.size + 1)
-            payload[0] = (img.imageInfo.rotationDegrees / 90).toByte()
-            System.arraycopy(jpeg, 0, payload, 1, jpeg.size)
-            val bmp = decode(payload)
+            val payload = VideoUtil.encode(img, 40) ?: return
+            val bmp = VideoUtil.decode(payload)
             if (bmp != null) handler.post { localFrame.value = bmp.asImageBitmap() }
             c.send(T_VIDEO, payload)
         } catch (e: Exception) {
@@ -633,44 +627,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun handleVideo(data: ByteArray) {
-        if (data.size < 2) return
-        val bmp = decode(data) ?: return
+        val bmp = VideoUtil.decode(data) ?: return
         handler.post { remoteFrame.value = bmp.asImageBitmap() }
-    }
-
-    private fun decode(p: ByteArray): Bitmap? {
-        val bmp = BitmapFactory.decodeByteArray(p, 1, p.size - 1) ?: return null
-        val rot = p[0].toInt() * 90
-        if (rot == 0) return bmp
-        val m = Matrix()
-        m.postRotate(rot.toFloat())
-        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-    }
-
-    private fun toNv21(img: ImageProxy): ByteArray {
-        val w = img.width
-        val h = img.height
-        val yP = img.planes[0]
-        val uP = img.planes[1]
-        val vP = img.planes[2]
-        val out = ByteArray(w * h * 3 / 2)
-        val yBuf = yP.buffer
-        var pos = 0
-        for (row in 0 until h) {
-            yBuf.position(row * yP.rowStride)
-            yBuf.get(out, pos, w)
-            pos += w
-        }
-        val uBuf = uP.buffer
-        val vBuf = vP.buffer
-        for (row in 0 until h / 2) {
-            for (col in 0 until w / 2) {
-                val ui = row * uP.rowStride + col * uP.pixelStride
-                val vi = row * vP.rowStride + col * vP.pixelStride
-                out[pos++] = vBuf.get(vi)
-                out[pos++] = uBuf.get(ui)
-            }
-        }
-        return out
     }
 }
