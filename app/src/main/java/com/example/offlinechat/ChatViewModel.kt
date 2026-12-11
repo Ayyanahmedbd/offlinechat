@@ -29,7 +29,12 @@ import java.util.concurrent.Executors
 
 enum class Kind { SELF, OTHER, SYSTEM }
 
-data class ChatMsg(val kind: Kind, val sender: String, val text: String)
+data class ChatMsg(
+    val kind: Kind,
+    val sender: String,
+    val text: String,
+    val bn: String? = null
+)
 
 private const val RATE = 16000
 private const val FRAME = 1280
@@ -48,7 +53,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val started = mutableStateOf(false)
     val transmitting = mutableStateOf(false)
     val receivingFrom = mutableStateOf<String?>(null)
-    var myName = "বন্ধু"
+    var myName = "Friend"
 
     @Volatile
     private var recording = false
@@ -57,11 +62,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private var track: AudioTrack? = null
     private var written = 0
 
-    private fun sys(text: String) {
-        messages.add(ChatMsg(Kind.SYSTEM, "", text))
+    private fun sys(en: String, bn: String) {
+        messages.add(ChatMsg(Kind.SYSTEM, "", en, bn))
     }
 
-    // ---------- ভয়েস প্লেব্যাক ----------
+    private fun nm(id: String): String = names[id] ?: tr("Someone", "কেউ")
+
+    // ---------- voice playback ----------
 
     private fun releaseTrack() {
         try {
@@ -127,12 +134,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     if (idx >= 0) {
                         messages.add(ChatMsg(Kind.OTHER, s.substring(0, idx), s.substring(idx + 1)))
                     } else {
-                        messages.add(ChatMsg(Kind.OTHER, names[id] ?: "কেউ", s))
+                        messages.add(ChatMsg(Kind.OTHER, nm(id), s))
                     }
                 }
                 1 -> {
                     if (recording || b.size <= 1) return
-                    receivingFrom.value = names[id] ?: "কেউ"
+                    receivingFrom.value = nm(id)
                     handler.removeCallbacks(endRx)
                     handler.postDelayed(endRx, 700)
                     play(b)
@@ -154,9 +161,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (r.status.isSuccess) {
                 endpoints.add(id)
                 connectedCount.value = endpoints.size
-                sys("${names[id] ?: "কেউ"} যুক্ত হয়েছে")
+                val n = nm(id)
+                sys("$n joined", "$n যুক্ত হয়েছে")
             } else {
-                sys("কানেকশন ব্যর্থ (কোড ${r.status.statusCode})")
+                val c = r.status.statusCode
+                sys("Connection failed (code $c)", "কানেকশন ব্যর্থ (কোড $c)")
             }
         }
 
@@ -164,7 +173,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             endpoints.remove(id)
             requested.remove(id)
             connectedCount.value = endpoints.size
-            sys("${names[id] ?: "কেউ"} বিচ্ছিন্ন হয়েছে")
+            val n = nm(id)
+            sys("$n left", "$n বিচ্ছিন্ন হয়েছে")
         }
     }
 
@@ -174,7 +184,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 client.requestConnection(myName, id, connCb)
                     .addOnFailureListener {
                         requested.remove(id)
-                        sys("রিকোয়েস্ট ব্যর্থ: ${it.message}")
+                        val m = it.message
+                        sys("Request failed: $m", "রিকোয়েস্ট ব্যর্থ: $m")
                     }
             }
         }
@@ -186,20 +197,43 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun start(name: String) {
         if (started.value) return
-        myName = name.ifBlank { "বন্ধু" }
+        myName = name.ifBlank { "Friend" }
         started.value = true
-        sys("আশেপাশের ফোন খোঁজা হচ্ছে...")
+        sys("Looking for nearby phones...", "আশেপাশের ফোন খোঁজা হচ্ছে...")
         client.startAdvertising(
             myName, serviceId, connCb,
             AdvertisingOptions.Builder().setStrategy(strategy).build()
-        ).addOnFailureListener { sys("Advertising ব্যর্থ: ${it.message}") }
+        ).addOnFailureListener {
+            val m = it.message
+            sys("Advertising failed: $m", "Advertising ব্যর্থ: $m")
+        }
         client.startDiscovery(
             serviceId, discCb,
             DiscoveryOptions.Builder().setStrategy(strategy).build()
-        ).addOnFailureListener { sys("Discovery ব্যর্থ: ${it.message}") }
+        ).addOnFailureListener {
+            val m = it.message
+            sys("Discovery failed: $m", "Discovery ব্যর্থ: $m")
+        }
     }
 
-    // ---------- টেক্সট পাঠানো ----------
+    fun leave() {
+        recording = false
+        transmitting.value = false
+        handler.removeCallbacks(endRx)
+        receivingFrom.value = null
+        playExec.execute { releaseTrack() }
+        client.stopAllEndpoints()
+        client.stopAdvertising()
+        client.stopDiscovery()
+        endpoints.clear()
+        requested.clear()
+        names.clear()
+        messages.clear()
+        connectedCount.value = 0
+        started.value = false
+    }
+
+    // ---------- text ----------
 
     fun send(text: String) {
         if (text.isBlank()) return
@@ -208,17 +242,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val body = (myName + "\n" + text).toByteArray(Charsets.UTF_8)
             client.sendPayload(endpoints.toList(), Payload.fromBytes(byteArrayOf(0) + body))
         } else {
-            sys("কেউ যুক্ত নেই, মেসেজ কাউকে যায়নি")
+            sys("Nobody is connected, message was not delivered", "কেউ যুক্ত নেই, মেসেজ কাউকে যায়নি")
         }
     }
 
-    // ---------- ভয়েস পাঠানো (Push-to-Talk) ----------
+    // ---------- voice (push-to-talk) ----------
 
     @SuppressLint("MissingPermission")
     fun startTalking() {
         if (recording) return
         if (endpoints.isEmpty()) {
-            sys("কেউ যুক্ত নেই, কথা কাউকে যাবে না")
+            sys("Nobody is connected, voice will not be heard", "কেউ যুক্ত নেই, কথা কাউকে যাবে না")
             return
         }
         if (receivingFrom.value != null) return
@@ -232,12 +266,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 maxOf(minBuf, FRAME * 4)
             )
         } catch (e: Exception) {
-            sys("মাইক চালু হয়নি: ${e.message}")
+            val m = e.message
+            sys("Microphone failed: $m", "মাইক চালু হয়নি: $m")
             return
         }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             rec.release()
-            sys("মাইক চালু হয়নি। মাইক্রোফোন পারমিশন দিন")
+            sys(
+                "Microphone failed. Allow microphone permission",
+                "মাইক চালু হয়নি। মাইক্রোফোন পারমিশন দিন"
+            )
             return
         }
         recording = true
